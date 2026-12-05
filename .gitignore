@@ -176,3 +176,6 @@ cython_debug/
 **/fastf1_http_cache.sqlite
 main
 *.ff1pkl
+season_2026.json
+season_2026.lock
+season_2026.json.tmp
