@@ -141,21 +141,30 @@
 
 <div id="main-content"></div>
 
-<!-- Bootstrap JS -->
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.5/dist/js/bootstrap.bundle.min.js"></script>
 <script>
-    window.addEventListener('load', function () {
-        fetch('/api/events')
-            .then(response => response.text())
-            .then(data => {
-                document.getElementById('main-content').innerHTML = data;
+    function initCarousel() {
+        const carouselEl = document.getElementById('eventCarousel');
+        if (carouselEl && window.bootstrap) {
+            window.bootstrap.Carousel.getOrCreateInstance(carouselEl);
+        }
+    }
 
-                // Instantly hide loader and show content
-                document.getElementById('loader').style.display = 'none';
-                document.getElementById('main-content').style.display = 'block';
-            });
-    });
+    fetch('/api/events')
+        .then(response => response.text())
+        .then(data => {
+            document.getElementById('main-content').innerHTML = data;
+            document.getElementById('loader').style.display = 'none';
+            document.getElementById('main-content').style.display = 'block';
+
+            if (document.readyState === 'complete') {
+                initCarousel();
+            } else {
+                window.addEventListener('load', initCarousel);
+            }
+        });
 </script>
+<!-- Bootstrap JS is only required for the carousel controls. -->
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.5/dist/js/bootstrap.bundle.min.js"></script>
 
 </body>
 </html>

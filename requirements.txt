@@ -1,5 +1,5 @@
-fastf1==3.8.3
-django==6.0.7
-gunicorn==26.0.0
+fastf1==3.10.0
+django==6.1.4
+gunicorn==27.0.1
 requests==2.34.2
-pandas==2.3.3
+pandas==3.1.2

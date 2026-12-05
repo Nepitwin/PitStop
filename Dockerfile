@@ -1,5 +1,5 @@
 # Use the official Python runtime image
-FROM python:3.14.3-alpine AS builder
+FROM python:3.14.10-alpine3.24 AS builder
 
 # Create the app directory
 RUN mkdir /app
@@ -23,7 +23,7 @@ COPY requirements.txt  /app/
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Stage 2: Production stage
-FROM python:3.14.3-alpine
+FROM python:3.14.10-alpine3.24
 
 RUN adduser -D -G www-data www-data && \
     mkdir /app && \

@@ -4,3 +4,7 @@ __pycache__/
 *.pyc
 *.pyo
 staticfiles/
+season_2026.json
+season_2026.lock
+season_2026.json.tmp
+*.ff1pkl

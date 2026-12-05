@@ -1,9 +1,9 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional
-from collections import defaultdict
 
 import fastf1
 import pandas as pd
+import requests
 from fastf1.events import EventSchedule
 
 from pitstop.model.race_event import RaceEvent, EventInfo
@@ -11,6 +11,9 @@ from pitstop.model.race_session import RaceSession
 
 
 class FormulaApi:
+    JOLPICA_BASE = "https://api.jolpi.ca/ergast/f1"
+    REQUEST_TIMEOUT = 10
+
     SEASON_ROSTER_2026 = {
         "Lando Norris": "Red Bull Racing",
         "Oscar Piastri": "McLaren",
@@ -52,9 +55,12 @@ class FormulaApi:
         "Alpine F1 Team": "Alpine"
     }
 
+    cache_directory: Optional[str] = None
+
     @staticmethod
     def set_cache_directory(cache_dir: str) -> None:
-        fastf1.Cache.enable_cache(cache_dir)
+        FormulaApi.cache_directory = cache_dir
+        fastf1.Cache.configure(cache_dir=cache_dir)
 
     @staticmethod
     def get_event_schedule(year: int, include_testing: bool = False) -> EventSchedule:
@@ -66,132 +72,154 @@ class FormulaApi:
 
     @staticmethod
     def get_all_race_events(schedule: EventSchedule) -> list[RaceEvent]:
-
         events = []
-        year = schedule.year
+        now = datetime.now(timezone.utc)
 
         for _, event in schedule.iterrows():
-            session_one = RaceSession(event['Session1'], event['Session1Date'])
-            session_two = RaceSession(event['Session2'], event['Session2Date'])
-            session_three = RaceSession(event['Session3'], event['Session3Date'])
-            session_four = RaceSession(event['Session4'], event['Session4Date'])
-            session_five = RaceSession(event['Session5'], event['Session5Date'])
+            sessions = [
+                RaceSession(FormulaApi.as_text(event["Session1"]), event["Session1Date"]),
+                RaceSession(FormulaApi.as_text(event["Session2"]), event["Session2Date"]),
+                RaceSession(FormulaApi.as_text(event["Session3"]), event["Session3Date"]),
+                RaceSession(FormulaApi.as_text(event["Session4"]), event["Session4Date"]),
+                RaceSession(FormulaApi.as_text(event["Session5"]), event["Session5Date"]),
+            ]
 
-            sessions = [session_one, session_two, session_three, session_four, session_five]
-
-            event_info = EventInfo(event['RoundNumber'],
-                event['EventName'],
-                f"{event['Location']} - {event['Country']}",
-                event['EventDate'],
-                sessions)
+            event_info = EventInfo(
+                int(event["RoundNumber"]),
+                FormulaApi.as_text(event["EventName"]),
+                f"{FormulaApi.as_text(event['Location'])} - {FormulaApi.as_text(event['Country'])}",
+                event["EventDate"],
+                sessions,
+            )
 
             race_event = RaceEvent(event_info)
-
-            date = event['EventDate'].date()
-            current_data = datetime.now().date()
-
-            # Event is in future
-            if date < current_data:
+            race_start = FormulaApi.to_utc(event["Session5Date"])
+            if race_start is not None and race_start <= now:
                 race_event.finished = True
-
-            # Verify if event has finished
-            if date == current_data:
-                session = fastf1.get_session(year, event['RoundNumber'], 'R')
-                session.load(laps=False, telemetry=False, weather=False, messages=False)
-                if not session.results.empty:
-                    race_event.finished = True
 
             events.append(race_event)
 
         return events
 
     @staticmethod
-    def get_standings(schedule: EventSchedule) -> tuple[pd.DataFrame, pd.DataFrame]:
-
+    def get_standings(schedule: EventSchedule) -> tuple[list[dict], list[dict]]:
         year = schedule.year
+        driver_pts = {}
+        constructor_pts = {}
 
-        driver_pts = defaultdict(float)
-        constructor_pts = defaultdict(float)
+        for driver, team in FormulaApi._get_roster_from_year(year).items():
+            driver_pts[FormulaApi.DRIVER_NAMES.get(driver, driver)] = 0
+            constructor_pts[FormulaApi.TEAM_NAMES.get(team, team)] = 0
 
-        # --- Seed roster with 0 points (guarantees non-empty standings) ---
-        for driver, team in FormulaApi.SEASON_ROSTER_2026.items():
-            driver_pts[driver] = 0.0
-            constructor_pts[team] = 0.0
-
-        now = pd.Timestamp.utcnow()
-
-        for _, event in schedule.iterrows():
-            round_num = event['RoundNumber']
-            race_date = event['Session5Date']
-
-            if race_date > now:
-                break  # Skip upcoming races
-
-            # --- Race Session ---
-            FormulaApi._get_standing_results_from_round(
-                year, round_num, "R", driver_pts, constructor_pts
-            )
-
-            # --- Sprint Session ---
-            FormulaApi._get_standing_results_from_round(
-                year, round_num, "S", driver_pts, constructor_pts
-            )
-
-        if len(driver_pts) == 0 and len(constructor_pts) == 0:
-            for driver, team in FormulaApi._get_roster_from_year(year).items():
-                driver_pts[driver] = 0.0
-                constructor_pts[team] = 0.0
-
-        driver_df = pd.DataFrame([
-            {'Driver': FormulaApi.DRIVER_NAMES.get(name, name), 'Points': pts}
-            for name, pts in driver_pts.items()
-        ])
-
-        driver_df = (
-            driver_df.groupby("Driver", as_index=False)["Points"]
-            .sum()
-            .sort_values(by="Points", ascending=False)
-            .reset_index(drop=True)
+        driver_rows = FormulaApi._standings_rows(
+            FormulaApi._get_json(FormulaApi._standings_url(year, "driverStandings")),
+            "DriverStandings",
         )
+        for row in driver_rows:
+            name = FormulaApi._driver_name(row)
+            if name is None:
+                continue
+            driver_pts[name] = FormulaApi._points(row.get("points"))
 
-        constructor_df = pd.DataFrame([
-            {'Constructor': FormulaApi.TEAM_NAMES.get(name, name), 'Points': pts}
-            for name, pts in constructor_pts.items()
-        ])
-
-        constructor_df = (
-            constructor_df.groupby("Constructor", as_index=False)["Points"]
-            .sum()
-            .sort_values(by='Points', ascending=False)
-            .reset_index(drop=True)
+        constructor_rows = FormulaApi._standings_rows(
+            FormulaApi._get_json(FormulaApi._standings_url(year, "constructorStandings")),
+            "ConstructorStandings",
         )
+        for row in constructor_rows:
+            name = FormulaApi._constructor_name(row)
+            if name is None:
+                continue
+            constructor_pts[name] = FormulaApi._points(row.get("points"))
 
-        driver_df.index += 1
-        constructor_df.index += 1
-        driver_df.insert(0, 'Position', driver_df.index)
-        constructor_df.insert(0, 'Position', constructor_df.index)
-
-        return driver_df, constructor_df
+        return FormulaApi._ranked(driver_pts, "Driver"), FormulaApi._ranked(constructor_pts, "Constructor")
 
     @staticmethod
-    def _get_standing_results_from_round(year: int,
-                                         round_number: int,
-                                         identifier: str,
-                                         driver_pts: dict,
-                                         constructor_pts: dict) -> None:
+    def to_utc(value) -> Optional[datetime]:
+        if value is None:
+            return None
         try:
-            session = fastf1.get_session(year, round_number, identifier)
-            session.load(laps=False, telemetry=False, weather=False, messages=False)
-            results = session.results
+            if bool(pd.isna(value)):
+                return None
+        except (TypeError, ValueError):
+            return None
 
-            for _, row in results.iterrows():
-                points = row['Points']
-                name = row['FullName']
-                team = row['TeamName']
-                driver_pts[name] += points
-                constructor_pts[team] += points
-        except ValueError:
-            pass  # No sprint for this round
+        if hasattr(value, "to_pydatetime"):
+            value = value.to_pydatetime()
+        if not isinstance(value, datetime):
+            return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    @staticmethod
+    def as_text(value) -> str:
+        if value is None:
+            return ""
+        try:
+            if bool(pd.isna(value)):
+                return ""
+        except (TypeError, ValueError):
+            return str(value)
+        return str(value)
+
+    @staticmethod
+    def _standings_url(year: int, kind: str) -> str:
+        return f"{FormulaApi.JOLPICA_BASE}/{year}/{kind}.json"
+
+    @staticmethod
+    def _get_json(url: str) -> dict:
+        response = requests.get(
+            url,
+            timeout=FormulaApi.REQUEST_TIMEOUT,
+            headers={"User-Agent": "PitStop/1.0"},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    @staticmethod
+    def _standings_rows(payload: dict, key: str) -> list:
+        try:
+            table = payload["MRData"]["StandingsTable"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("Unexpected Jolpica standings payload") from exc
+
+        standings_lists = table.get("StandingsLists") or []
+        if not standings_lists:
+            return []
+        return standings_lists[-1].get(key) or []
+
+    @staticmethod
+    def _driver_name(row: dict) -> Optional[str]:
+        driver = row.get("Driver") or {}
+        given = driver.get("givenName") or ""
+        family = driver.get("familyName") or ""
+        name = f"{given} {family}".strip()
+        if not name:
+            return None
+        return FormulaApi.DRIVER_NAMES.get(name, name)
+
+    @staticmethod
+    def _constructor_name(row: dict) -> Optional[str]:
+        constructor = row.get("Constructor") or {}
+        name = constructor.get("name") or ""
+        if not name:
+            return None
+        return FormulaApi.TEAM_NAMES.get(name, name)
+
+    @staticmethod
+    def _points(value) -> int | float:
+        number = float(value or 0)
+        if number.is_integer():
+            return int(number)
+        return number
+
+    @staticmethod
+    def _ranked(points: dict, label: str) -> list[dict]:
+        ordered = sorted(points.items(), key=lambda item: (-item[1], item[0]))
+        return [
+            {"Position": index, label: name, "Points": pts}
+            for index, (name, pts) in enumerate(ordered, start=1)
+        ]
 
     @staticmethod
     def _get_roster_from_year(year: int) -> dict:
